@@ -883,12 +883,16 @@ directory's root stay in full, which is what you want for `signers`.
           {:offset 0 :dirty? false}
           hunks))
 
+(def ^:private window-cap
+  "The longest file, in lines, whose windows `window-starts` indexes."
+  200000)
+
 (defn- window-starts
   "hash -> ascending 1-based start lines of every window of `len` lines in
    `trimmed`, whose lines are trimmed already, which leaves `norm-hash`
    nothing to trim in each of the windows a line falls in."
   [trimmed len]
-  (if-not (and (pos? len) (<= len (count trimmed)) (<= (count trimmed) 200000))
+  (if-not (and (pos? len) (<= len (count trimmed)) (<= (count trimmed) window-cap))
     {}
     (persistent!
      (reduce (fn [m i]
@@ -1241,6 +1245,37 @@ directory's root stay in full, which is what you want for `signers`.
         (not (fs/readable? f))
         (not ((tracked-set) path)))))
 
+(defn- longest-signed-line
+  "The longest line, trimmed, of the lines `record` signed for, read at the
+   commit that confirms it; nil when no commit does."
+  [{:keys [path start end] :as record}]
+  (when-let [commit (anchor-commit record)]
+    (->> (subvec (lines-of (read-at-commit commit path)) (dec start) end)
+         (map str/trim)
+         (apply max-key count))))
+
+(defn- may-hold?
+  "Could `try-anchor` find `record` reviewed in the text file at `p`? Past a
+   byte-identical file, both its routes to a reviewed answer, the projected
+   range and the moved block, need a window of the record's length hashing to
+   its content hash, so a file without one is passed over before it costs a
+   diff. Such a window holds every line the record signed for, so a file
+   missing `probe`, the longest of them or nil when no commit confirms them,
+   is passed over before its windows are hashed. A file too long to index,
+   which the moved block never searches, is left for `try-anchor`."
+  [{:keys [start end content-hash file-hash]} probe p]
+  (let [c (read-worktree p)]
+    (or (not= :text (:kind c))
+        (= file-hash (:hash c))
+        (and (or (nil? probe)
+                 ;; `lines-of` drops the CR of a CR NEL ending, so such a line
+                 ;; is not in the text as it reads
+                 (str/ends-with? probe "\u0085")
+                 (str/includes? (:text c) probe))
+             (or (> (:line-count c) window-cap)
+                 (seq (occurrences (file-windows @(:lines c) (inc (- end start)))
+                                   content-hash 1)))))))
+
 (defn resolve-region
   "Current state of a stored record against the working tree. A file that
    changed is diffed through `fetch-hunks!` when a caller ran it over this
@@ -1270,9 +1305,11 @@ directory's root stay in full, which is what you want for `signers`.
         (if (= :reviewed (:state old-res))
           old-res
           ;; git's rename beats an unrelated file that took over the old path
-          (let [moved (look renamed)]
+          (let [moved (look renamed)
+                probe (delay (longest-signed-line record))]
             (or (first (filter #(= :reviewed (:state %)) moved))
-                (first (filter #(= :reviewed (:state %)) (look added)))
+                (first (filter #(= :reviewed (:state %))
+                               (look (filter #(may-hold? record @probe %) added))))
                 old-res
                 (first moved)
               (case (:kind at-old)

@@ -1110,6 +1110,16 @@
     (is (= [[140 150 "reviewed" "block moved" true]] (anchors dir "long.txt")))
     (is (= [] (:stale (stale-json dir))))))
 
+(deftest a-region-whose-file-is-gone-is-found-in-a-file-added-since
+  (let [dir (long-record! "long.txt:50-60")]
+    (git! dir "rm" "-q" "long.txt")
+    ;; too little of long.txt for git to call either file a rename of it, and
+    ;; the decoy holds the record's last lines without the whole block
+    (commit! dir {"decoy.txt" (str (numbered "other" 1 300) (numbered 55 70))
+                  "new.txt" (str (numbered "other" 1 300) (numbered 50 60))})
+    (is (= [[301 311 "reviewed" nil true]] (anchors dir "new.txt")))
+    (is (= [] (anchors dir "decoy.txt")))))
+
 (deftest a-ticket-reference-reports-its-whole-region-not-the-hunk
   (let [dir (long-record!)]
     (legu! dir "ticket" "long.txt:1-150" "T-1")
