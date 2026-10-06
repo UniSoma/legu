@@ -31,7 +31,9 @@ _Avoid_: approve, sign off, check off
 To drop every review record and ticket reference anchored at a region, or
 stored against it if its file is gone. Forgetting is the only way state leaves
 the store other than a supersede; it says nothing about the code, only that
-legu should stop tracking it.
+legu should stop tracking it. Forgetting the missing ones under a path drops
+the review records and ticket references there that no longer anchor anywhere,
+and nothing that still does.
 _Avoid_: unmark, delete, clear, reset
 
 **Ticket reference**:
@@ -60,9 +62,10 @@ no line of its own to point at leaves a seam instead.
 _Avoid_: dirty, outdated, invalidated
 
 **Missing**:
-A review record whose file no longer exists or cannot be read. It is reported,
-counts toward nothing, and is kept until forgotten. Not a state a region can be
-in.
+A review record or ticket reference whose file no longer exists or cannot be
+read, and that no rename or added file accounts for. It is reported, counts
+toward nothing, and is kept until forgotten (ADR-0020). Not a state a region
+can be in, and never stale: there is nothing left to re-read.
 _Avoid_: deleted, orphaned
 
 ### Anchoring
@@ -127,8 +130,10 @@ _Avoid_: duplicate, stray, orphan
 ### Coverage
 
 **Eligible file**:
-A tracked file not excluded by the store's ignore list. Only lines of eligible
-files count.
+A tracked file present and readable in the working tree and not excluded by
+the store's ignore list. Only lines of eligible files count. A tracked file
+deleted from the working tree, or one legu cannot read, is not eligible, so its
+records are missing (ADR-0006).
 _Avoid_: in scope, included, countable
 
 **Coverage**:
