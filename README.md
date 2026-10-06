@@ -59,6 +59,7 @@ legu mark src/core.clj:40-95           # mark a region reviewed as it stands now
 legu mark src/core.clj                 # the whole file
 legu ticket src/core.clj:40-95 lgu-01k7  # anchor a ticket reference to a region
 legu forget src/core.clj:40-95         # drop that region's state
+legu forget --missing [<path>]         # drop the records whose files are gone
 legu status [<path>] [--gaps]          # the three numbers, then per-file state
 legu regions src/core.clj              # current anchors and their provenance
 legu stale                             # regions that need a re-read
@@ -139,12 +140,17 @@ To decide a region's current state, legu:
 3. if that fails, follows the file: the rename git reports since the reviewed
    commit (at a low similarity threshold, so a small file that was renamed
    *and* edited is still matched), and — only when the original path is gone —
-   files added since then that contain the reviewed block;
+   files added since then that contain the reviewed block, searching at most
+   1000 of them;
 4. reports *missing* if the file is gone entirely, and otherwise reports the
    region in fragments: every hunk that landed inside it is stale at the lines
    that hunk wrote, and the runs of lines between the hunks stay reviewed where
    those hunks left them
    ([ADR-0018](docs/adr/0018-staleness-is-per-hunk-not-per-region.md)).
+   A missing record's reason is `file is gone`, or, when git reported N files
+   added since and step 3 stopped at 1000,
+   `file is gone; 1000 of N added files searched`: the block may sit in a file
+   legu never read.
 
 Four consequences worth stating plainly:
 
@@ -183,6 +189,22 @@ trusted on the diff alone, and `mark` and `forget` act on whole records. A
 nothing fails: it exits 1 and names the records anchored across the range, so
 you can name one that exists. Mark regions roughly the size you can hold in
 your head at once.
+
+A record whose file is gone stays in the store until it is forgotten
+([ADR-0020](docs/adr/0020-a-missing-record-is-kept-until-forgotten.md)).
+`forget --missing [<path>]` forgets those in one go: every review record and
+ticket reference stored under the path, a file or a directory, or anywhere
+without one, that anchors nowhere. A record that still anchors, moved, renamed
+or stale, is kept, and so is the record of a file that is there but cannot be
+read, since that cause often passes. It prints
+`forgot 2 review records, 1 ticket reference under <path>`. When it kept any it
+adds `; kept 1 review record, 0 ticket references of unreadable files`, and
+says `forgot nothing` if it kept them all. When nothing under the path is
+missing it prints `nothing missing`. It exits 0 in each case. `--json` gives
+the counts under `forgot` and `kept`, each `{"regions": R, "tickets": T}`, and
+the `path`, null when none was given. It takes a file or a directory, not a
+region, and fails when no sidecar is stored under the path or a sidecar under
+it cannot be read.
 
 A block-move is only trusted when it is unambiguous: exactly one matching block
 in the file now, and no twin of it at review time. Two identical blocks where
@@ -297,9 +319,9 @@ the returned records are unreviewed.
 
 Text and binary files use `condition: "present"`. Missing and unreadable files
 use their condition name and report `total: 0`. Empty and binary files have
-`total: 1`, `opaque: true`, and null bounds. A tracked missing or unreadable
-file remains eligible. An existing ignored or untracked file has
-`eligible: false` and an `exclusion-reason`, but still returns its records.
+`total: 1`, `opaque: true`, and null bounds. An ignored, untracked, missing or
+unreadable file has `eligible: false` and an `exclusion-reason`, but still
+returns its records.
 
 An unreadable sidecar makes `complete` false. The command still exits 0, lists
 the sidecar under repository-relative `errors`, and writes the warning to
@@ -396,8 +418,49 @@ files, lockfiles, fixtures. The ignore list uses gitignore syntax, and git
 itself does the matching, so negations and directory patterns behave exactly
 as you expect.
 
+A tracked file deleted from the working tree but not yet committed, or one legu
+cannot read, is not eligible either: it has no row in `status` or `next`, and
+its records are missing, as after a committed deletion, with the reason
+`file is gone` or `file is unreadable`. Each unreadable file is named once on
+stderr, so a file with no records does not drop out of the numbers unnoticed.
+
 Binary files (detected by a NUL byte in the first 8 KB) and empty files count
 as one line each.
+
+A review record whose file is gone or cannot be read, and which no rename or
+added file accounts for, is missing. It counts toward none of the three
+numbers, and legu keeps it until `forget` drops it: a file restored at the same
+path can still anchor it
+([ADR-0020](docs/adr/0020-a-missing-record-is-kept-until-forgotten.md)).
+`legu status` lists the missing records stored under its path in a `MISSING`
+block after the tickets, one row each with the region it was made at, the
+reason, and who reviewed it when:
+
+```
+MISSING  1
+  src/old.clj:10-40     file is gone  reviewed 2026-08-28T01:00:00Z by Ada
+```
+
+`status --json` carries them in a top-level `missing` array next to `tickets`,
+empty when nothing is missing. `start` and `end` are the bounds the record was
+made with, null for an opaque record, and `original` is shaped as in `regions`:
+
+```json
+"missing": [{
+  "path": "src/old.clj",
+  "start": 10,
+  "end": 40,
+  "reason": "file is gone",
+  "original": {"path": "src/old.clj", "start": 10, "end": 40,
+               "commit": "a1b2c3...", "timestamp": "2026-08-28T01:00:00Z",
+               "reviewer": "Ada"}
+}]
+```
+
+A missing ticket reference is not in this block: it stays in the tickets block
+with the state `missing`.
+
+`legu stale` lists only stale lines, in text and in `--json`.
 
 ## Signing
 

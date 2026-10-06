@@ -737,6 +737,39 @@ holds two STALE rows and one NEXT row, in that order."
                 (should (equal "b.el:1:50" (legu-test--queue-row-at-point)))))))
       (kill-buffer buffer))))
 
+(ert-deftest legu-test-the-missing-heading-follows-the-path-scope ()
+  (legu-test--with-queue
+    (plist-put (legu-snapshot "/tmp/x/") :missing
+               (list (list :path "b.el" :start 60 :end 70 :reason "file is gone"
+                           :timestamp "2026-08-28T01:00:00Z")
+                     (list :path "gone.bin" :reason "file is gone")))
+    (legu-list--render)
+    (let ((text (substring-no-properties (buffer-string))))
+      (should (string-match-p "^MISSING  2 records$" text))
+      (should (< (string-match "^STALE" text) (string-match "^MISSING" text)
+                 (string-match "^NEXT" text))))
+    (legu-test--goto-queue-row "gone.bin:1:1")
+    (should (equal "gone.bin" (plist-get (legu-list--at-point) :target)))
+    ;; There is no file to open, so a mark or a diff of it is refused.
+    (should-error (legu-list-mark) :type 'user-error)
+    (should-error (legu-list-diff) :type 'user-error)
+    (should (eq 'legu-missing
+                (get-text-property (save-excursion (search-forward "missing")
+                                                   (match-beginning 0))
+                                   'face)))
+    (setq legu-list--scope "b.el")
+    (legu-list--render)
+    (let ((text (substring-no-properties (buffer-string))))
+      (should (string-match-p "^MISSING  1 record$" text))
+      (should (string-match-p "^b\\.el:60:70: .*missing +file is gone +reviewed 2026-08-28$"
+                              text))
+      (should-not (string-match-p "gone\\.bin" text)))
+    (legu-test--goto-queue-row "b.el:60:70")
+    (should (equal "b.el:60-70" (plist-get (legu-list--at-point) :target)))
+    (setq legu-list--scope "a.el")
+    (legu-list--render)
+    (should-not (string-match-p "MISSING" (buffer-string)))))
+
 
 ;;;; JSON edge cases
 
@@ -1442,6 +1475,7 @@ no evidence that the region moved."
       (should (equal "stale" (alist-get 'state stale)))
       (should (equal "content changed" (alist-get 'reason stale)))
       (should (equal "missing" (alist-get 'condition missing)))
+      (should-not (alist-get 'eligible missing))
       (should (= 0 (alist-get 'total missing)))
       (let ((record (car (alist-get 'regions missing))))
         (should (equal "missing" (alist-get 'state record)))
@@ -1459,7 +1493,8 @@ no evidence that the region moved."
            (record (car (alist-get 'regions data))))
       (should (equal "unreadable" (alist-get 'condition data)))
       (should (= 0 (alist-get 'total data)))
-      (should (eq t (alist-get 'eligible data)))
+      (should-not (alist-get 'eligible data))
+      (should (equal "file is unreadable" (alist-get 'exclusion-reason data)))
       (should (equal "missing" (alist-get 'state record)))
       (should (equal "file is unreadable" (alist-get 'reason record)))
       (should-not (alist-get 'start record)))))
@@ -2251,8 +2286,9 @@ before review records: everything a rewrite must put straight."
         (should (= 10 (alist-get 'start ticket)))
         (should (= 20 (alist-get 'end ticket)))
         (should (equal "T-1" (alist-get 'ticket ticket)))))
+    ;; ADR-0020: a missing record is reported by status, not as stale.
     (let ((stale (legu-test--stale-regions root)))
-      (should (equal '("gone.txt" "stale.txt")
+      (should (equal '("stale.txt")
                      (sort (mapcar (lambda (r) (alist-get 'path r)) stale) #'string<))))
     (let* ((status (legu--parse-json (nth 1 (legu-test--legu "status" "--json"))))
            (row (lambda (path)
@@ -2263,7 +2299,9 @@ before review records: everything a rewrite must put straight."
       (should (= 11 (alist-get 'reviewed (funcall row "moved.txt"))))
       (should (= 11 (alist-get 'reviewed (funcall row "stale.txt"))))
       (should (= 1 (alist-get 'stale (funcall row "stale.txt"))))
-      (should (= 6 (length (alist-get 'tickets status)))))
+      (should (= 6 (length (alist-get 'tickets status))))
+      (should (equal '("gone.txt") (mapcar (lambda (m) (alist-get 'path m))
+                                           (alist-get 'missing status)))))
     ;; Every one of them can still be forgotten, the file gone or not.
     (dolist (path '("text.txt" "binary.dat" "empty.txt" "moved.txt" "stale.txt" "gone.txt"))
       (let ((result (legu-test--legu "forget" path)))
@@ -3227,6 +3265,47 @@ shown and `messages' to what was echoed, and answers a regions query with
                      (lambda () (not (legu-test--sidecar-text root "a.txt")))))
             (should-not legu--failures))
         (kill-buffer buffer)))))
+
+(ert-deftest legu-test-integration-a-missing-record-is-listed-under-missing-and-forgotten-there ()
+  ;; ADR-0020: a record whose file is gone is kept until forgotten, so the
+  ;; queue shows it under a heading of its own, never as a stale region,
+  ;; and forgetting it is the one thing its row can do.
+  (legu-test--with-repo (list (cons "a.txt" (concat (legu-test--lines 20) "\n"))
+                              (cons "gone.txt" (concat (legu-test--lines 10) "\n")))
+    (legu-test--legu "mark" "a.txt:5-10")
+    (legu-test--legu "mark" "gone.txt:2-4")
+    (with-temp-file (expand-file-name "a.txt" root)
+      (insert (legu-test--lines 20) "\n")
+      (goto-char (point-min)) (forward-line 6) (insert "changed\n"))
+    (legu-test--git "rm" "-q" "gone.txt")
+    (legu-test--git "commit" "-qm" "drop gone.txt")
+    (let ((buffer nil))
+      (unwind-protect
+          (save-window-excursion
+            (legu-list)
+            (setq buffer (current-buffer))
+            (should (legu-test--wait
+                     (lambda () (string-match-p "^MISSING" (buffer-string)))))
+            (let* ((text (substring-no-properties (buffer-string)))
+                   (stale (string-match "^STALE  " text))
+                   (missing (string-match "^MISSING  1 record$" text))
+                   (row (string-match "^gone\\.txt:2:4: .*file is gone" text)))
+              (should stale)
+              (should missing)
+              (should (< stale missing row))
+              (should-not (string-match-p "gone\\.txt" (substring text 0 missing))))
+            (legu-test--goto-queue-row "gone.txt:2:4")
+            (let (prompts)
+              (cl-letf (((symbol-function 'yes-or-no-p)
+                         (lambda (prompt) (push prompt prompts) t)))
+                (legu-list-forget))
+              (should (string-match-p "gone\\.txt:2-4" (car prompts))))
+            (should (legu-test--wait
+                     (lambda () (not (string-match-p "gone\\.txt" (buffer-string))))))
+            (should-not (string-match-p "^MISSING" (buffer-string)))
+            (should-not (legu-test--sidecar-text root "gone.txt"))
+            (should-not legu--failures))
+        (when (buffer-live-p buffer) (kill-buffer buffer))))))
 
 
 (provide 'legu-tests)

@@ -548,6 +548,128 @@
         (is (= (str "legu: nothing to forget at " target "\n") err) target)))
     (is (nil? (sidecar-lines dir "alpha.txt")))))
 
+;; ADR-0020: a missing record stays in the store until forgotten, and
+;; `forget --missing` forgets the missing ones under a path in one go.
+
+(defn- delete-and-commit!
+  "Removes paths from git and the working tree, in one commit."
+  [dir & paths]
+  (apply git! dir "rm" "-rq" "--" paths)
+  (git! dir "commit" "-qm" "delete"))
+
+(defn- forget! [dir & args]
+  ((juxt :exit :out :err) (apply legu! dir "forget" args)))
+
+(defn- unreadable!
+  "Replaces paths in the working tree with links to /proc/1/mem, a regular
+   file nobody but its process may read, whoever runs the suite, where a chmod
+   would not stop root. A case calling this runs only where that file exists."
+  [dir & paths]
+  (doseq [path paths]
+    (fs/delete (fs/file dir path))
+    (fs/create-sym-link (fs/file dir path) "/proc/1/mem")))
+
+(deftest forget-missing-drops-the-missing-records-and-reports-each-kind
+  (let [dir (scratch-repo!)]
+    (legu! dir "mark" "alpha.txt:1-2")
+    (legu! dir "mark" "sub/beta.txt:1-2")
+    (legu! dir "mark" "sub/beta.txt:3-3")
+    (legu! dir "ticket" "sub/beta.txt:2" "T-1")
+    (delete-and-commit! dir "sub/beta.txt")
+    (is (= [0 "forgot 2 review records, 1 ticket reference\n" ""]
+           (forget! dir "--missing")))
+    (is (nil? (sidecar-lines dir "sub/beta.txt")))
+    (is (= 2 (count (sidecar-lines dir "alpha.txt"))))))
+
+(deftest forget-missing-under-a-path-drops-only-what-is-stored-there
+  (let [dir (scratch-repo!)
+        files ["old/one.txt" "old/two.txt" "older/three.txt" "four.txt"]]
+    (write-files! dir (zipmap files (repeat "x\ny\n")))
+    (git! dir "add" "-A")
+    (git! dir "commit" "-qm" "more")
+    (doseq [f files] (legu! dir "mark" f))
+    (apply delete-and-commit! dir files)
+    (is (= [0 "forgot 2 review records, 0 ticket references under old\n" ""]
+           (forget! dir "--missing" "old/")))
+    (is (= [nil nil] (map #(sidecar-lines dir %) ["old/one.txt" "old/two.txt"])))
+    (is (= [0 "forgot 1 review record, 0 ticket references under four.txt\n" ""]
+           (forget! dir "four.txt" "--missing")))
+    (is (nil? (sidecar-lines dir "four.txt")))
+    (is (some? (sidecar-lines dir "older/three.txt")))))
+
+(deftest forget-missing-keeps-a-record-that-followed-a-rename-and-went-stale
+  (let [dir (scratch-repo!)
+        ten (str/join (for [i (range 1 11)] (str "line " i "\n")))]
+    (write-files! dir {"ten.txt" ten})
+    (git! dir "add" "-A")
+    (git! dir "commit" "-qm" "ten")
+    (legu! dir "mark" "alpha.txt:1-2")
+    (legu! dir "mark" "ten.txt:1-5")
+    (legu! dir "ticket" "ten.txt:2" "T-1")
+    (git! dir "mv" "ten.txt" "renamed.txt")
+    (write-files! dir {"renamed.txt" (str/replace ten "line 3\n" "line three\n")})
+    (git! dir "commit" "-qam" "rename and edit")
+    (is (str/includes? (:out (legu! dir "stale")) "renamed.txt:3-3  stale"))
+    (let [before (store-snapshot dir)]
+      (is (= [0 "nothing missing\n" ""]
+             (forget! dir "--missing")))
+      (is (= [0 "nothing missing under ten.txt\n" ""]
+             (forget! dir "--missing" "ten.txt")))
+      (is (= before (store-snapshot dir))))))
+
+(deftest forget-missing-keeps-the-records-of-a-file-it-cannot-read
+  (when (fs/exists? "/proc/1/mem")
+    (let [dir (scratch-repo!)]
+      (write-files! dir {"empty.txt" ""})
+      (git! dir "add" "-A")
+      (git! dir "commit" "-qm" "empty")
+      (legu! dir "mark" "alpha.txt:1-2")
+      (legu! dir "mark" "sub/beta.txt:1-2")
+      (legu! dir "ticket" "sub/beta.txt:3" "T-1")
+      (legu! dir "mark" "empty.txt")
+      (unreadable! dir "sub/beta.txt" "empty.txt")
+      (delete-and-commit! dir "alpha.txt")
+      (let [kept (map #(sidecar-lines dir %) ["sub/beta.txt" "empty.txt"])]
+        (is (= [0 (str "forgot 1 review record, 0 ticket references;"
+                       " kept 2 review records, 1 ticket reference of unreadable files\n")
+                ""]
+               (forget! dir "--missing")))
+        (is (nil? (sidecar-lines dir "alpha.txt")))
+        (is (= kept (map #(sidecar-lines dir %) ["sub/beta.txt" "empty.txt"])))
+        ;; what is left is missing, so it is not `nothing missing`
+        (is (= [0 (str "forgot nothing under sub;"
+                       " kept 1 review record, 1 ticket reference of unreadable files\n")
+                ""]
+               (forget! dir "--missing" "sub")))
+        (is (= {:forgot {:regions 0 :tickets 0} :kept {:regions 2 :tickets 1} :path nil}
+               (json/parse-string (:out (legu! dir "forget" "--missing" "--json")) true)))
+        (is (= kept (map #(sidecar-lines dir %) ["sub/beta.txt" "empty.txt"])))))))
+
+(deftest forget-missing-refuses-a-path-with-nothing-stored-and-a-region
+  (let [dir (scratch-repo!)]
+    (legu! dir "mark" "sub/beta.txt")
+    (delete-and-commit! dir "sub/beta.txt")
+    ;; a mistyped path must not pass for a clean one
+    (fails-with dir ["forget" "--missing" "su"] "nothing to forget under su")
+    (fails-with dir ["forget" "--missing" "alpha.txt"] "nothing to forget under alpha.txt")
+    (fails-with dir ["forget" "--missing" "sub/beta.txt:1-2"]
+                "forget --missing takes a file or directory, not a region: sub/beta.txt:1-2")))
+
+(deftest forget-missing-in-json-reports-both-counts-and-the-path
+  (let [dir (scratch-repo!)
+        forget-json #(json/parse-string (:out (apply legu! dir "forget" "--missing" "--json" %&)) true)]
+    (legu! dir "mark" "sub/beta.txt")
+    (legu! dir "ticket" "alpha.txt:1" "T-1")
+    (legu! dir "ticket" "sub/beta.txt:1" "T-2")
+    (is (= {:forgot {:regions 0 :tickets 0} :kept {:regions 0 :tickets 0} :path nil}
+           (forget-json)))
+    (delete-and-commit! dir "sub/beta.txt" "alpha.txt")
+    (is (= {:forgot {:regions 1 :tickets 1} :kept {:regions 0 :tickets 0} :path "sub"}
+           (forget-json "sub")))
+    (is (= {:forgot {:regions 0 :tickets 1} :kept {:regions 0 :tickets 0} :path nil}
+           (forget-json)))
+    (is (= [nil nil] (map #(sidecar-lines dir %) ["sub/beta.txt" "alpha.txt"])))))
+
 (defn- write-sidecar! [dir path text]
   (let [f (sidecar-file dir path)]
     (fs/create-dirs (fs/parent f))
@@ -636,6 +758,19 @@
     (is (str/includes? (refuses-the-sidecar dir "alpha.txt") "not a review record"))
     (write-sidecar! dir "alpha.txt" "{\"schema\":4}\n[1,2,3]\n")
     (is (str/includes? (refuses-the-sidecar dir "alpha.txt") "not a review record"))))
+
+(deftest forget-missing-refuses-a-sidecar-it-cannot-read-under-its-path
+  (let [dir (scratch-repo!)
+        reason "schema 3 is not the schema legu writes (4)"]
+    (legu! dir "mark" "sub/beta.txt")
+    (delete-and-commit! dir "sub/beta.txt")
+    (write-sidecar! dir "gone.txt" "{\"schema\":3}\n")
+    (fails-with dir ["forget" "--missing"]
+                (str "cannot read " (sidecar-file dir "gone.txt") ": " reason))
+    (is (= [0 "forgot 1 review record, 0 ticket references under sub\n"
+            (str "legu: cannot read " (sidecar-file dir "gone.txt") ": " reason "\n")]
+           (forget! dir "--missing" "sub")))
+    (is (nil? (sidecar-lines dir "sub/beta.txt")))))
 
 ;; ---------------------------------------------------------------- store layout
 
@@ -846,6 +981,14 @@
 
 (defn- status-json [dir]
   (json/parse-string (:out (legu! dir "status" "--json")) true))
+
+(defn- missing-items
+  "The missing review records status lists, under path when one is given."
+  [dir & path]
+  (for [m (:missing (json/parse-string
+                     (:out (apply legu! dir "status" (concat path ["--json"])))
+                     true))]
+    [(:path m) (:start m) (:end m) (:reason m)]))
 
 (defn- next-json [dir]
   (json/parse-string (:out (legu! dir "next" "--json")) true))
@@ -1120,6 +1263,23 @@
     (is (= [[301 311 "reviewed" nil true]] (anchors dir "new.txt")))
     (is (= [] (anchors dir "decoy.txt")))))
 
+(defn- added-files
+  "Files `added/<from>.txt`..`added/<to>.txt`, numbered to four digits, each
+   one line no record holds."
+  [from to]
+  (into {} (for [n (range from (inc to))]
+             [(format "added/%04d.txt" n) (str "added " n "\n")])))
+
+(deftest a-missing-record-says-when-the-added-file-search-hit-its-limit
+  (let [dir (long-record! "long.txt:50-60")]
+    (git! dir "rm" "-q" "long.txt")
+    (commit! dir (added-files 1 1000))
+    (is (= [[nil nil "missing" "file is gone" false]] (anchors dir "long.txt")))
+    (commit! dir (added-files 1001 1001))
+    (let [reason "file is gone; 1000 of 1001 added files searched"]
+      (is (= [[nil nil "missing" reason false]] (anchors dir "long.txt")))
+      (is (= [["long.txt" 50 60 reason]] (missing-items dir))))))
+
 (deftest a-ticket-reference-reports-its-whole-region-not-the-hunk
   (let [dir (long-record!)]
     (legu! dir "ticket" "long.txt:1-150" "T-1")
@@ -1128,6 +1288,82 @@
       (is (= 3 (count (:regions data))))
       (is (= [{:start 1 :end 150 :state "stale" :ticket "T-1"}]
              (map #(select-keys % [:start :end :state :ticket]) (:tickets data)))))))
+
+;; ADR-0020: a missing record is kept until forgotten, so status reports each
+;; one under the path it was given, in a block of its own after the tickets.
+
+(deftest status-reports-a-review-record-whose-file-is-gone
+  (let [dir (long-record! "long.txt:50-60")]
+    (delete-and-commit! dir "long.txt")
+    (let [[item & more] (:missing (status-json dir))]
+      (is (nil? more))
+      (is (= {:path "long.txt" :start 50 :end 60 :reason "file is gone"}
+             (dissoc item :original)))
+      (is (= {:path "long.txt" :start 50 :end 60 :reviewer reviewer}
+             (select-keys (:original item) [:path :start :end :reviewer])))
+      (is (re-matches #"[0-9a-f]{40}" (get-in item [:original :commit])))
+      (is (re-matches (re-pattern timestamp-re) (get-in item [:original :timestamp]))))
+    (let [{:keys [exit out]} (legu! dir "status")]
+      (is (= 0 exit))
+      (is (re-find #"(?m)^MISSING  1$" out))
+      (is (re-find #"(?m)^  long\.txt:50-60 +file is gone  reviewed .* by Test Reviewer$"
+                   out)))))
+
+(deftest status-with-nothing-missing-prints-no-missing-block
+  (let [dir (long-record! "long.txt:50-60")]
+    (is (= [] (missing-items dir)))
+    (is (not (str/includes? (:out (legu! dir "status")) "MISSING")))))
+
+(deftest status-path-lists-only-the-missing-records-stored-under-it
+  (let [dir (scratch-repo!)]
+    (commit! dir {"gone/a.txt" "a1\na2\n" "gone/empty.txt" "" "kept/b.txt" "b1\nb2\n"})
+    (doseq [target ["gone/a.txt:1-2" "gone/empty.txt" "kept/b.txt:2-2"]]
+      (legu! dir "mark" target "--reviewer" reviewer))
+    (delete-and-commit! dir "gone" "kept")
+    (let [listed #(map (partial take 3) (apply missing-items dir %&))]
+      ;; an opaque record was made with no bounds, and reports none
+      (is (= [["gone/a.txt" 1 2] ["gone/empty.txt" nil nil] ["kept/b.txt" 2 2]] (listed)))
+      (is (= [["gone/a.txt" 1 2] ["gone/empty.txt" nil nil]] (listed "gone")))
+      (is (= [["kept/b.txt" 2 2]] (listed "kept/b.txt")))
+      (is (= [] (listed "sub"))))
+    (is (re-find #"(?m)^  gone/empty\.txt +file is gone  "
+                 (:out (legu! dir "status" "gone"))))))
+
+(deftest missing-records-leave-the-coverage-numbers-alone
+  (let [dir (long-record! "long.txt:50-60")]
+    (legu! dir "mark" "alpha.txt:1-2" "--reviewer" reviewer)
+    (delete-and-commit! dir "long.txt")
+    (let [with-missing (:coverage (status-json dir))]
+      (is (= 0 (:exit (legu! dir "forget" "long.txt"))))
+      (is (= [] (missing-items dir)))
+      (is (= with-missing (:coverage (status-json dir))))
+      (is (= 2 (:reviewed with-missing))))))
+
+(deftest a-missing-ticket-reference-stays-in-the-tickets-block
+  (let [dir (long-record! "long.txt:50-60")]
+    (legu! dir "ticket" "long.txt:52-53" "T-1")
+    (delete-and-commit! dir "long.txt")
+    (let [data (status-json dir)]
+      (is (= [{:path "long.txt" :start 52 :end 53 :ticket "T-1" :state "missing"}]
+             (:tickets data)))
+      (is (= [["long.txt" 50 60 "file is gone"]] (missing-items dir)))
+      (is (not-any? :ticket (:missing data))))
+    (let [out (:out (legu! dir "status"))]
+      (is (re-find #"(?m)^  long\.txt:52-53 +T-1  missing$" out))
+      (is (re-find #"(?m)^MISSING  1$" out)))))
+
+(deftest stale-lists-nothing-for-a-review-record-whose-file-is-gone
+  (let [dir (long-record! "long.txt:50-60")]
+    (legu! dir "mark" "alpha.txt:1-2" "--reviewer" reviewer)
+    (delete-and-commit! dir "long.txt")
+    (write-files! dir {"alpha.txt" "changed\ntwo\nthree\nfour\nfive\n"})
+    (is (= [{:path "alpha.txt" :start 1 :end 1 :reason "content changed"
+             :state "stale"}]
+           (:stale (stale-json dir))))
+    (is (= "alpha.txt:1-1  stale  (content changed)\n" (:out (legu! dir "stale"))))
+    (git! dir "checkout" "-q" "--" "alpha.txt")
+    (is (= [] (:stale (stale-json dir))))
+    (is (= "nothing stale\n" (:out (legu! dir "stale"))))))
 
 (deftest a-record-no-commit-confirms-goes-stale-whole
   (let [dir (scratch-repo!)]
@@ -1148,6 +1384,107 @@
     (is (= 0 (:exit (legu! dir "mark" "long.txt:1-150" "--reviewer" reviewer))))
     (edit-73-97! dir)
     (is (= [[1 150 "stale" "content changed" false]] (anchors dir "long.txt")))))
+
+(defn- condition-of
+  "What `regions` says of path itself, and the state and reason of each of
+   its records."
+  [dir path]
+  (let [data (regions-json dir path)]
+    {:eligible (:eligible data) :condition (:condition data)
+     :exclusion-reason (:exclusion-reason data)
+     :records (for [r (:regions data)] [(:state r) (:reason r)])}))
+
+(defn- lines-naming
+  "The lines of out that mention path."
+  [out path]
+  (filter #(str/includes? % path) (str/split-lines out)))
+
+;; ADR-0006: a file deleted but not committed is as gone as a committed
+;; deletion, since the working tree is all legu measures against.
+(deftest a-file-deleted-from-the-working-tree-is-not-eligible
+  (let [dir (scratch-repo!)]
+    (legu! dir "mark" "alpha.txt" "--reviewer" reviewer)
+    (fs/delete (fs/file dir "alpha.txt"))
+    (let [{:keys [exit out err]} (legu! dir "status")
+          [row & more] (lines-naming out "alpha.txt")]
+      (is (= [0 ""] [exit err]))
+      ;; its one line is its record's, in the missing block
+      (is (nil? more))
+      (is (re-matches #"  alpha\.txt:1-5 +file is gone  reviewed .*" row)))
+    (is (nil? (file-row dir "alpha.txt")))
+    (is (= [["alpha.txt" 1 5 "file is gone"]] (missing-items dir)))
+    (is (not-any? #(= "alpha.txt" (:path %)) (:next (next-json dir))))
+    ;; The fixture's 12 lines less alpha's 5.
+    (is (= 7 (:lines (:coverage (status-json dir)))))
+    (is (= 7 (:eligible-lines (coverage-json dir))))
+    (is (= {:eligible false :condition "missing"
+            :exclusion-reason "file is gone"
+            :records [["missing" "file is gone"]]}
+           (condition-of dir "alpha.txt")))
+    (is (= "alpha.txt: missing, file is gone, 0 lines"
+           (first (str/split-lines (:out (legu! dir "regions" "alpha.txt"))))))
+    (git! dir "checkout" "--" "alpha.txt")
+    (is (= {:path "alpha.txt" :total 5 :reviewed 5 :stale 0 :unreviewed 0
+            :ranges "1-5"}
+           (file-row dir "alpha.txt")))
+    (is (= [] (missing-items dir)))
+    (is (= {:eligible true :condition "present" :exclusion-reason nil
+            :records [["reviewed" nil]]}
+           (condition-of dir "alpha.txt")))))
+
+(deftest a-file-legu-cannot-read-is-not-eligible-and-is-named-once
+  (when (fs/exists? "/proc/1/mem")
+    (let [dir (scratch-repo!)]
+      (legu! dir "mark" "alpha.txt" "--reviewer" reviewer)
+      (unreadable! dir "alpha.txt" "sub/beta.txt")
+      (doseq [command ["status" "next" "coverage"]]
+        (let [{:keys [exit out err]} (legu! dir command)]
+          (is (= 0 exit) command)
+          (is (= (str "legu: cannot read alpha.txt;"
+                      " it is left out of the eligible files\n"
+                      "legu: cannot read sub/beta.txt;"
+                      " it is left out of the eligible files\n")
+                 err)
+              command)
+          ;; status names alpha.txt only in its missing block
+          (is (every? #(re-matches #"  alpha\.txt:1-5 +file is unreadable  .*" %)
+                      (lines-naming out "alpha.txt"))
+              command)
+          (is (empty? (lines-naming out "beta.txt")) command)))
+      (is (nil? (file-row dir "alpha.txt")))
+      (is (= [["alpha.txt" 1 5 "file is unreadable"]] (missing-items dir)))
+      (is (not-any? #(#{"alpha.txt" "sub/beta.txt"} (:path %))
+                    (:next (next-json dir))))
+      ;; The fixture's 12 lines less alpha's 5 and beta's 3.
+      (is (= 4 (:eligible-lines (coverage-json dir))))
+      (is (= {:eligible false :condition "unreadable"
+              :exclusion-reason "file is unreadable"
+              :records [["missing" "file is unreadable"]]}
+             (condition-of dir "alpha.txt"))))))
+
+(deftest the-record-of-an-empty-or-binary-file-it-cannot-read-is-missing-as-unreadable
+  (when (fs/exists? "/proc/1/mem")
+    (let [dir (scratch-repo!)]
+      (commit! dir {"empty.txt" "" "data.bin" "a\u0000b"})
+      (legu! dir "mark" "empty.txt")
+      (legu! dir "mark" "data.bin")
+      (unreadable! dir "empty.txt" "data.bin")
+      (is (= [["data.bin" nil nil "file is unreadable"]
+              ["empty.txt" nil nil "file is unreadable"]]
+             (missing-items dir)))
+      (is (= [["missing" "file is unreadable"]] (:records (condition-of dir "empty.txt")))))))
+
+(deftest status-lines-up-the-columns-after-each-missing-reason
+  (when (fs/exists? "/proc/1/mem")
+    (let [dir (scratch-repo!)]
+      (legu! dir "mark" "alpha.txt" "--reviewer" reviewer)
+      (legu! dir "mark" "sub/beta.txt" "--reviewer" reviewer)
+      (delete-and-commit! dir "alpha.txt")
+      (unreadable! dir "sub/beta.txt")
+      (let [rows (filter #(str/includes? % "reviewed 2")
+                         (str/split-lines (:out (legu! dir "status"))))]
+        (is (= 2 (count rows)))
+        (is (apply = (map #(str/index-of % "reviewed 2") rows)) (str/join "\n" rows))))))
 
 ;; ------------------------------------------------------- relative indentation
 
@@ -1692,6 +2029,21 @@
     (is (= 0 (:exit (legu! dir "forget" "alpha.txt:4-5"))))
     (is (= [kept] (rest (sidecar-lines dir "alpha.txt"))))))
 
+(deftest forget-missing-leaves-the-signatures-of-the-records-it-keeps-alone
+  (let [dir (scratch-repo!)
+        key (list-key! dir reviewer)]
+    (legu! dir "mark" "alpha.txt:1-2")
+    (legu! dir "mark" "alpha.txt:4-5")
+    (legu! dir "mark" "sub/beta.txt")
+    (let [kept (sidecar-lines dir "alpha.txt")]
+      (delete-and-commit! dir "sub/beta.txt")
+      (is (= 0 (:exit (legu! dir "forget" "--missing"))))
+      (is (nil? (sidecar-lines dir "sub/beta.txt")))
+      (is (= kept (sidecar-lines dir "alpha.txt")))
+      (is (every? #(verifies? key %) (rest kept)))
+      (is (= [0 "2 review records, all valid\n" ""]
+             ((juxt :exit :out :err) (legu! dir "verify")))))))
+
 ;; ---------------------------------------------------------------- verify
 
 ;; ADR-0016: verify checks every review record's signature against the
@@ -1955,6 +2307,7 @@
   {["next"] ["--limit" "--order" "--help" "--json" "--version"]
    ["status"] ["--gaps" "--help" "--json" "--version"]
    ["mark"] ["--reviewer" "--help" "--json" "--version"]
+   ["forget"] ["--missing" "--help" "--json" "--version"]
    ["key" "init"] ["--help" "--json" "--version"]
    ["verify"] ["--help" "--json" "--version"]})
 

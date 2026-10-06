@@ -33,7 +33,9 @@ stored against it if its file is gone. Forgetting is the only way state leaves
 the store other than a supersede; it says nothing about the code, only that
 legu should stop tracking it. Forgetting the missing ones under a path drops
 the review records and ticket references there that no longer anchor anywhere,
-and nothing that still does.
+and nothing that still does. It keeps those of a file that is there but cannot
+be read: the cause often passes, and forgetting them would lose the review for
+good.
 _Avoid_: unmark, delete, clear, reset
 
 **Ticket reference**:

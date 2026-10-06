@@ -128,15 +128,17 @@ With a prefix argument THIS-FILE, scope it to the current file."
 
 (defun legu-list--identity ()
   "The row at point, as a key that survives a render, or nil.
-A stale row is its region: a mark that answers it is what removes it.  A
-queue row is its file, whose anchor moves to the next gap as the file is
-read, so the range is no part of what it is."
+A stale row is its region: a mark that answers it is what removes it, as
+a forget removes a missing row.  A queue row is its file, whose anchor
+moves to the next gap as the file is read, so the range is no part of
+what it is."
   (when-let* ((path (get-text-property (point) 'legu-path)))
-    (if (eq (get-text-property (point) 'legu-kind) 'stale)
-        (list 'stale path
-              (get-text-property (point) 'legu-start)
-              (get-text-property (point) 'legu-end))
-      (list 'next path))))
+    (let ((kind (get-text-property (point) 'legu-kind)))
+      (if (memq kind '(stale missing))
+          (list kind path
+                (get-text-property (point) 'legu-start)
+                (get-text-property (point) 'legu-end))
+        (list 'next path)))))
 
 (defun legu-list--anchor (pos)
   "What to put a cursor at POS back on after a render.
@@ -226,6 +228,7 @@ with a few lines read does not look like one with none."
         (insert "\n  " (legu-list--face "no snapshot yet — press g" 'legu-list-count) "\n")
       (legu-list--insert-coverage cov))
     (let ((stale (legu-list--insert-stale snapshot))
+          (_missing (legu-list--insert-missing snapshot))
           (next (legu-list--insert-next snapshot)))
       (legu-list--insert-empty cov stale next))
     (insert "\n" (legu-list--face
@@ -378,6 +381,10 @@ colon still visits correctly."
     (put-text-property from (point) 'legu-end (or end start 1))
     (put-text-property from (point) 'legu-kind kind)))
 
+(defun legu-list--anchor-text (path start end)
+  "The `path:start:end:' anchor `legu-list--row' draws for PATH."
+  (format "%s:%s:%s:" path (or start 1) (or end start 1)))
+
 (defun legu-list--anchor-width (anchors)
   "The column the row text starts at, given every anchor of a section.
 Wide enough that the columns line up, never so wide that the counts to
@@ -427,6 +434,16 @@ the right of them fall off the window.  Anchors past it are elided."
            'legu-list-count)
           "\n"))
 
+(defun legu-list--record-text (state face reason when-reviewed)
+  "A STALE or MISSING row's text: STATE in FACE, REASON, and the day of
+WHEN-REVIEWED when there is one."
+  (concat
+   (legu-list--face (format "%-8s" state) face)
+   (format " %-18s " (or reason ""))
+   (legu-list--face
+    (if when-reviewed (format "reviewed %s" (substring when-reviewed 0 10)) "")
+    'legu-list-count)))
+
 (defun legu-list--insert-stale (snapshot)
   "Insert SNAPSHOT's stale regions.  Returns how many rows were drawn."
   (let ((rows nil))
@@ -445,8 +462,7 @@ the right of them fall off the window.  Anchors past it are elided."
         (let ((legu-list--anchor-width
                (legu-list--anchor-width
                 (mapcar (lambda (row)
-                          (format "%s:%s:%s:" (car row) (or (nth 0 (cdr row)) 1)
-                                  (or (nth 1 (cdr row)) (nth 0 (cdr row)) 1)))
+                          (legu-list--anchor-text (car row) (nth 0 (cdr row)) (nth 1 (cdr row))))
                         rows))))
           (dolist (row rows)
             (let* ((path (car row)) (e (cdr row))
@@ -455,14 +471,41 @@ the right of them fall off the window.  Anchors past it are elided."
                    (when-reviewed (and record (alist-get 'timestamp record))))
               (legu-list--row
                path (nth 0 e) (nth 1 e) 'stale
-               (concat
-                (legu-list--face (format "%-8s" (or state "stale"))
-                                 (if (equal state "missing") 'legu-missing 'legu-stale))
-                (format " %-18s " (or (nth 2 e) ""))
-                (legu-list--face
-                 (if when-reviewed (format "reviewed %s" (substring when-reviewed 0 10)) "")
-                 'legu-list-count))))))))
+               (legu-list--record-text (or state "stale") 'legu-stale
+                                       (nth 2 e) when-reviewed)))))))
     (length rows)))
+
+(defun legu-list--insert-missing (snapshot)
+  "Insert SNAPSHOT's missing review records.  Returns how many rows were drawn.
+They come from `status', not `stale' (ADR-0020).  Each row carries
+the target that forgets it, since the CLI has nowhere else to find it."
+  (let ((rows nil))
+    (unless (eq legu-list--filter 'unreviewed)
+      (setq rows (seq-filter (lambda (m) (legu-list--scoped-p (plist-get m :path)))
+                             (plist-get snapshot :missing)))
+      (when rows
+        (legu-list--heading "MISSING" (length rows) "record")
+        (let ((legu-list--anchor-width
+               (legu-list--anchor-width
+                (mapcar (lambda (m)
+                          (legu-list--anchor-text (plist-get m :path)
+                                                  (plist-get m :start) (plist-get m :end)))
+                        rows))))
+          (dolist (m rows)
+            (let ((from (point)))
+              (legu-list--row
+               (plist-get m :path) (plist-get m :start) (plist-get m :end) 'missing
+               (legu-list--record-text "missing" 'legu-missing
+                                       (plist-get m :reason) (plist-get m :timestamp)))
+              (put-text-property from (point) 'legu-target
+                                 (legu-list--missing-target m)))))))
+    (length rows)))
+
+(defun legu-list--missing-target (missing)
+  "The `legu forget' target of MISSING: the path and bounds it was recorded with."
+  (let ((start (plist-get missing :start)))
+    (legu--target-string (plist-get missing :path)
+                         (and start (cons start (plist-get missing :end))))))
 
 (defun legu-list--insert-next (snapshot)
   "Insert SNAPSHOT's reading queue.  Returns how many rows were drawn."
@@ -516,7 +559,8 @@ The queue shows at most `legu-next-limit' of them."
     (list :path path
           :start (get-text-property (point) 'legu-start)
           :end (get-text-property (point) 'legu-end)
-          :kind (get-text-property (point) 'legu-kind))))
+          :kind (get-text-property (point) 'legu-kind)
+          :target (get-text-property (point) 'legu-target))))
 
 (defun legu-list--rows-in-region ()
   "Every row the active region touches, or the row at point."
@@ -561,8 +605,15 @@ With OTHER-WINDOW, in another window."
   (interactive)
   (legu-list-visit t))
 
+(defun legu-list--refuse-missing (rows)
+  "Refuse an action on ROWS that would open the file of a missing record."
+  (when-let* ((row (seq-find (lambda (r) (eq (plist-get r :kind) 'missing)) rows)))
+    (user-error "legu: %s is a missing record; forgetting it is all there is to do"
+                (plist-get row :target))))
+
 (defun legu-list--in-source (row fn)
   "Visit ROW's file in another window and call FN there."
+  (legu-list--refuse-missing (list row))
   (let ((buffer (find-file-noselect
                  (expand-file-name (plist-get row :path) legu-list--root))))
     (with-current-buffer buffer
@@ -580,6 +631,7 @@ nobody has opened -- that one is always confirmed by name."
   (let* ((rows (legu-list--rows-in-region))
          (whole (seq-remove (lambda (r) (eq (plist-get r :kind) 'stale)) rows)))
     (unless rows (user-error "legu: no row at point"))
+    (legu-list--refuse-missing rows)
     ;; The rows are collected; the selection has been consumed.  A render
     ;; while the writes are in flight erases the buffer under the mark, and
     ;; what is left is a region from `point-min' to point.  (Evil's own
@@ -637,11 +689,45 @@ nobody has opened -- that one is always confirmed by name."
   (interactive)
   (let ((row (legu-list--at-point)))
     (unless row (user-error "legu: no row at point"))
-    (legu-list--in-source
-     row (lambda (r)
-           (legu-forget (if (eq (plist-get r :kind) 'stale)
-                            (cons (plist-get r :start) (plist-get r :end))
-                          '(4)))))))
+    (if (eq (plist-get row :kind) 'missing)
+        (legu-list--forget-missing row)
+      (legu-list--in-source
+       row (lambda (r)
+             (legu-forget (if (eq (plist-get r :kind) 'stale)
+                              (cons (plist-get r :start) (plist-get r :end))
+                            '(4))))))))
+
+(defun legu-list--forget-missing (row)
+  "Forget the missing record of ROW, after a prompt, then redraw the queue.
+There is no file to visit, so the forget goes straight to the CLI."
+  (let ((root legu-list--root)
+        (target (plist-get row :target)))
+    (unless (yes-or-no-p
+             (format "Forget the missing record %s?  (recoverable from git) " target))
+      (user-error "legu: cancelled"))
+    (legu--enqueue-write
+     root (list "forget" target)
+     (lambda (status stdout stderr)
+       (if (eq status 'ok)
+           (progn (message "%s" (string-trim stdout))
+                  (legu-list--drop-missing root row))
+         (legu--record-failure root "forget" target stderr)
+         (message "%s" (propertize (string-trim stderr) 'face 'warning)))))))
+
+(defun legu-list--drop-missing (root row)
+  "Take what a confirmed forget of ROW dropped out of ROOT's snapshot.
+A forget naming bounds drops the records stored with exactly those; one
+naming only the path drops every record stored under it."
+  (when-let* ((snapshot (legu-snapshot root)))
+    (let ((path (plist-get row :path))
+          (target (plist-get row :target)))
+      (plist-put snapshot :missing
+                 (seq-remove (lambda (m)
+                               (and (equal path (plist-get m :path))
+                                    (or (equal target path)
+                                        (equal target (legu-list--missing-target m)))))
+                             (plist-get snapshot :missing)))
+      (legu-list-refresh-buffers root))))
 
 (defun legu-list-toggle-filter ()
   "Cycle the queue filter: everything, stale only, unreviewed only."

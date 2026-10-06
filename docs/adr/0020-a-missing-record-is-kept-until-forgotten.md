@@ -10,8 +10,19 @@ still anchor. The cost is that sidecars of deleted files stay in the store
 until someone forgets them, so `status` reports every missing record rather
 than letting them pile up unseen.
 
+`forget --missing` drops the missing records under a path in one go, but keeps
+those of a file that is still in the working tree and cannot be read. Such a
+file has gone nowhere, and what stops legu reading it, a permission or a lock,
+often passes; dropping its records would lose the review for good once it
+does. A file deleted from the working tree, committed or not, has its records
+dropped. The run says how many it kept, so a store still holding missing
+records never reads as clean.
+
 ## Considered options
 
 - Retire a record once a commit deletes its file and git reports no rename:
   the store stays clean, but `status` would rewrite sidecars, and a restore
   would find its review gone.
+- Let `forget --missing` drop an unreadable file's records too: one rule for
+  every missing record, but a passing permission problem would cost every
+  review of the file.

@@ -1,14 +1,17 @@
 ---
 id: lgu-01m495s68zt2
 title: Missing records get their own place in status and a bulk forget
-status: open
+status: closed
 type: feature
 priority: 2
 mode: afk
 created: '2026-10-06T17:57:00.831245570Z'
-updated: '2026-10-06T17:57:00.831245570Z'
+updated: '2026-10-06T19:14:18.595194789Z'
+closed: '2026-10-06T19:14:18.595194789Z'
 tags:
 - ready-for-agent
+external_refs:
+- git:307d91ff31314469e42e80fbf04856ddc3e078f7
 ---
 
 ## Problem Statement
@@ -262,3 +265,13 @@ vocabulary (Missing, Eligible file, Forget) is in CONTEXT.md.
   `a.txt:1-2  missing  (file is gone)`, and `next` prints "everything is
   reviewed and current". After a plain `rm b.txt`, `status` lists `b.txt` as
   0 lines, "fully reviewed".
+
+## Notes
+
+**2026-10-06T18:07:57.873078734Z**
+
+Decided 2026-10-06: forget --missing keeps the records of an unreadable file (reason `file is unreadable`). The file still exists and the cause is often passing, so dropping them would lose evidence for good. A file deleted from the working tree, committed or not, is still forgotten. It still removes only what status lists as missing.
+
+**2026-10-06T19:14:18.595194789Z**
+
+Missing records have their own block in status and a bulk forget --missing, and no longer show up in stale. Deleted and unreadable files are no longer eligible. Code-review fixes made unreadable opaque files report file is unreadable and made forget --missing report what it kept.

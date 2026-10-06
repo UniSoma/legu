@@ -701,6 +701,7 @@ here is live, and short by whatever those files held."
                    :started started
                    :duration (float-time (time-subtract (current-time) started))
                    :rows rows :eligible eligible :stale stale :tickets tickets
+                   :missing (legu--missing-records sdata)
                    :coverage (list :files files :lines lines :reviewed reviewed
                                    :stale nstale :never (- lines reviewed nstale))
                    :queue queue
@@ -711,6 +712,17 @@ here is live, and short by whatever those files held."
       (legu--warn-once (list 'store-error (plist-get e :file) (plist-get e :reason))
                        (format "legu: skipped %s (%s); its lines are missing from every number"
                                (plist-get e :file) (plist-get e :reason))))))
+
+(defun legu--missing-records (sdata)
+  "The missing review records of SDATA, `status --json' parsed, as plists.
+An opaque record has nil bounds."
+  (mapcar (lambda (m)
+            (let ((original (alist-get 'original m)))
+              (list :path (alist-get 'path m)
+                    :start (alist-get 'start m) :end (alist-get 'end m)
+                    :reason (alist-get 'reason m)
+                    :timestamp (alist-get 'timestamp original))))
+          (alist-get 'missing sdata)))
 
 (defun legu--parent-key (path)
   "Reproduce the CLI's (str (fs/parent (fs/path PATH))) sort key.

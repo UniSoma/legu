@@ -50,6 +50,11 @@ C-c r s          the diff since the commit you read it at, in a side window
 r                re-mark it and put the windows back
 ```
 
+When a file you reviewed is gone, its review records are missing. The queue
+lists them under a MISSING heading below STALE, at the region each was made
+at, and `k` (`x` under evil) on a row forgets that record once you confirm.
+They never show under STALE.
+
 ## Keys
 
 All under `C-c r` (`legu-prefix-key`), and only in buffers where `legu-mode`
@@ -158,7 +163,8 @@ an older asynchronous answer.
    under the same condition. Once a snapshot is cached, most opens are covered
    by it and this tier is skipped too.
 3. **A repository snapshot**, from one `legu status --json` and one
-   `legu stale --json`, run asynchronously and cached. `legu coverage` and
+   `legu stale --json`, run asynchronously and cached. The queue's MISSING
+   rows are the `missing` array of `status`. `legu coverage` and
    `legu next` are never invoked: both are arithmetic over the same rows, and
    an ERT test asserts the derived numbers equal the CLI's own, row for row.
    That halves the work a refresh costs.
@@ -298,7 +304,7 @@ the mark it produced.
 emacs -Q --batch -L . -l legu-tests.el -f ert-run-tests-batch-and-exit
 ```
 
-164 tests. The pure half covers range arithmetic, the sidecar reader, the
+175 tests. The pure half covers range arithmetic, the sidecar reader, the
 derived coverage numbers, the dired column's sums and formatting, painting
 precedence, the queue's redraw after a mark and the overlay lifecycle. The other
 half drives the real `legu` binary against real scratch git repositories —

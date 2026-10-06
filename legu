@@ -1220,6 +1220,10 @@ directory's root stay in full, which is what you want for `signers`.
                              (mapv #(cond-> % (not= p path) (assoc :moved? true))
                                    frags))))))))))
 
+(def ^:private added-cap
+  "The most files added since a record's commit that are searched for its block."
+  1000)
+
 (defn- candidate-paths
   "Where a record's file may have gone since `commit`. :renamed is git's own
    answer, and carries a mark with it even when the content changed; :added is
@@ -1229,7 +1233,17 @@ directory's root stay in full, which is what you want for `signers`.
     {:renamed [] :added []}
     (let [{:keys [renames added]} (diff-summary commit)]
       {:renamed (if-let [r (get renames path)] [r] [])
-       :added (if gone? (take 1000 added) [])})))
+       :added (if gone? (take added-cap added) [])
+       :added-count (if gone? (count added) 0)})))
+
+(defn- gone-reason
+  "Why a record whose file is gone is missing, saying so when the search among
+   the `added-count` files added since its commit stopped at `added-cap`, since
+   then its block may sit in a file that was never read."
+  [added-count]
+  (if (> added-count added-cap)
+    (format "file is gone; %d of %d added files searched" added-cap added-count)
+    "file is gone"))
 
 (defn- may-have-moved?
   "Could a record stored under `path` anchor somewhere else? True wherever
@@ -1281,11 +1295,12 @@ directory's root stay in full, which is what you want for `signers`.
    changed is diffed through `fetch-hunks!` when a caller ran it over this
    record first, as `resolve-regions` does, and on its own otherwise.
    => {:state :reviewed|:stale|:missing :path :start :end :moved? :reason},
-   and :fragments where the record's lines did not all change together."
+   and :fragments where the record's lines did not all change together. A
+   missing record whose file is there but cannot be read has :unreadable?."
   [{:keys [path start end opaque file-hash commit] :as record}]
   (let [at-old (read-worktree path)
         gone? (not (#{:text :binary} (:kind at-old)))
-        {:keys [renamed added]} (candidate-paths commit path gone?)]
+        {:keys [renamed added added-count]} (candidate-paths commit path gone?)]
     (if opaque
       (let [hit (first (for [p (concat [path] renamed added)
                              :let [c (read-worktree p)]
@@ -1296,7 +1311,9 @@ directory's root stay in full, which is what you want for `signers`.
           (not gone?) {:state :stale :path path :reason "content changed"}
           (seq renamed) {:state :stale :path (first renamed) :moved? true
                          :reason "content changed"}
-          :else {:state :missing :path path :reason "file is gone"}))
+          (= :unreadable (:kind at-old)) {:state :missing :path path :unreadable? true
+                                          :reason "file is unreadable"}
+          :else {:state :missing :path path :reason (gone-reason added-count)}))
       (let [old-res (when (= :text (:kind at-old)) (try-anchor record path at-old))
             look (fn [ps] (for [p ps
                                 :let [c (read-worktree p)]
@@ -1316,9 +1333,9 @@ directory's root stay in full, which is what you want for `signers`.
                 :binary {:state :stale :path path :start start :end end
                          :reason "file became binary"}
                 :unreadable {:state :missing :path path :start start :end end
-                             :reason "file is unreadable"}
+                             :unreadable? true :reason "file is unreadable"}
                 {:state :missing :path path :start start :end end
-                 :reason "file is gone"}))))))))
+                 :reason (gone-reason added-count)}))))))))
 
 (defn resolve-regions
   "`resolve-region` of each record, in order, with their files diffed a
@@ -1363,23 +1380,28 @@ directory's root stay in full, which is what you want for `signers`.
 
 (defn eligible-files
   "Files whose lines count toward coverage, with their line counts. An empty
-   file is one opaque region, and counts as one line like a binary does."
+   file is one opaque region, and counts as one line like a binary does. A
+   tracked file missing from the working tree or unreadable there is left
+   out, so its records are missing (ADR-0006). An unreadable one is named on
+   stderr: with no records it would leave the numbers without a word."
   []
   (let [ignored (ignored-files)
         skipped (skipped-paths)
-        all (if *git?* (tracked-files) (walk-files))]
-    (vec (for [p all
-               :when (and (not (ignored p))
-                          (not (skipped p))
-                          (not (in-store? p)))]
-           (let [c (read-worktree p)]
-             ;; an opaque region is one line to read, whether binary or empty
-             {:path p
-              :binary (= :binary (:kind c))
-              :lines (case (:kind c)
-                       :text (max 1 (:line-count c))
-                       :binary 1
-                       0)})))))
+        all (if *git?* (tracked-files) (walk-files))
+        files (for [p all
+                    :when (and (not (ignored p))
+                               (not (skipped p))
+                               (not (in-store? p)))]
+                [p (:kind (read-worktree p))])]
+    (doseq [[p kind] files :when (= :unreadable kind)]
+      (binding [*out* *err*]
+        (println (str "legu: cannot read " p "; it is left out of the eligible files"))))
+    (vec (for [[p kind] files
+               :when (#{:text :binary} kind)]
+           ;; an opaque region is one line to read, whether binary or empty
+           {:path p
+            :binary (= :binary kind)
+            :lines (if (= :text kind) (max 1 (:line-count (read-worktree p))) 1)}))))
 
 (defn- fragments-or-whole
   "What a resolved record answers for: its fragments where the lines it covers
@@ -1389,18 +1411,20 @@ directory's root stay in full, which is what you want for `signers`.
 
 (defn resolved-by-path
   "path -> {:reviewed [[start end] ...] :stale [[start end] ...]} at current
-   locations, one range per fragment, overlapping as the records do."
-  []
-  (reduce (fn [acc res]
-            (if (= :missing (:state res))
-              acc
-              (reduce (fn [acc {:keys [state start end]}]
-                        (update-in acc [(:path res) state] (fnil conj [])
-                                   (if start [start end] [1 1])))
-                      acc
-                      (fragments-or-whole res))))
-          {}
-          (resolve-regions (records))))
+   locations, one range per fragment, overlapping as the records do. Given
+   the resolutions of every record, folds those instead of anchoring again."
+  ([] (resolved-by-path (resolve-regions (records))))
+  ([resolutions]
+   (reduce (fn [acc res]
+             (if (= :missing (:state res))
+               acc
+               (reduce (fn [acc {:keys [state start end]}]
+                         (update-in acc [(:path res) state] (fnil conj [])
+                                    (if start [start end] [1 1])))
+                       acc
+                       (fragments-or-whole res))))
+           {}
+           resolutions)))
 
 ;; Coverage counts lines through [start end] ranges rather than sets of line
 ;; numbers: twenty overlapping records on each of 10,000 files are millions
@@ -2026,11 +2050,13 @@ directory's root stay in full, which is what you want for `signers`.
                                            {:reason (:reason fragment)})}))
         (fragments-or-whole current)))
 
-(defn- path-eligibility [path ignored]
+(defn- path-eligibility [path kind ignored]
   (cond
     (in-store? path) [false "legu metadata"]
     (ignored path) [false "excluded by .review/ignore"]
     (and *git?* (not ((tracked-set) path))) [false "not tracked by git"]
+    (= :missing kind) [false "file is gone"]
+    (= :unreadable kind) [false "file is unreadable"]
     :else [true nil]))
 
 (defn- render-current-record [path record]
@@ -2090,44 +2116,103 @@ directory's root stay in full, which is what you want for `signers`.
                        where (if covering? "covering" "overlapping")
                        (str/join ", " (map #(str path (fmt-region %)) found)))))))))
 
-(defn cmd-forget [{:keys [opts]}]
-  (let [target (parse-target (:target opts))
-        path (rel-path (:path target))
-        {:keys [start end]} target
-        region {:path path :start start :end end}
-        ;; the file may be long gone: match where a record sits now, or where
-        ;; it was recorded
-        stored-match? (fn [sidecar r]
-                        (and (= sidecar path)
-                             (or (nil? start)
-                                 (and (= start (:start r)) (= end (:end r))))))
-        dropped (atom 0)]
-    (assert-readable! path)
+(defn- pluralize
+  "n and noun, the noun plural unless n is 1."
+  [n noun]
+  (str n " " noun (when (not= 1 n) "s")))
+
+(defn- forget-missing!
+  "Drop every review record and ticket reference stored under the path in
+   :target, or anywhere without one, whose anchoring finds it missing. Missing
+   is what `resolve-region` says, so a record that followed a rename or went
+   stale is kept. So is a missing one whose file cannot be read (ADR-0020),
+   and it is counted as kept, so a run that leaves missing records behind
+   never says `nothing missing`."
+  [opts]
+  (let [target (:target opts)
+        prefix (some-> target (str/replace #"/$" "") rel-path)
+        sidecars (filter #(under? % prefix) (stored-paths))
+        kinds [:regions :tickets]]
+    (when (and target (:start (parse-target target)))
+      (die (str "forget --missing takes a file or directory, not a region: " target)))
+    (when (and prefix (empty? sidecars))
+      (die (str "nothing to forget under " prefix)))
     (parse-store!)
-    (when start
-      (let [rs (vec (concat (records) (ticket-records)))]
-        (prefetch! rs)))
-    (doseq [sidecar (stored-paths)
-            :let [state (read-state sidecar)]
-            :when state
-            :let [keep? (fn [r]
-                          (if (or (stored-match? sidecar r)
-                                  (and start (same-region? region (assoc r :path sidecar))))
-                            (do (swap! dropped inc) false)
-                            true))
-                  pruned (-> state
-                             (update :regions #(vec (filter keep? %)))
-                             (update :tickets #(vec (filter keep? %))))]
-            :when (not= state pruned)]
-      (save-state! (assoc pruned :path sidecar)))
-    ;; Forget acts on whole records (ADR-0018): a range inside one matches
-    ;; nothing, and saying so with exit 0 was a silent no-op in every caller.
-    (when (zero? @dropped)
-      (refuse-empty-forget! path start end))
-    (emit opts {:forgot @dropped :path path :start start :end end}
-          (fn [_] (println (format "forgot %d record%s at %s%s"
-                                   @dropped (if (= 1 @dropped) "" "s") path
-                                   (if start (str ":" start "-" end) "")))))))
+    ;; A sidecar that does not parse may hold missing records, so one under
+    ;; the path refuses the whole forget; one outside it is only named.
+    (run! assert-readable! sidecars)
+    (run! read-state (stored-paths))
+    (let [states (mapv read-state sidecars)
+          stored (vec (for [state states kind kinds r (kind state)]
+                        [kind (assoc r :path (:path state))]))
+          missing (for [[[kind r] res] (map vector stored (resolve-regions (map second stored)))
+                        :when (= :missing (:state res))]
+                    {:kind kind :record r :kept? (boolean (:unreadable? res))})
+          forgotten (set (map :record (remove :kept? missing)))
+          pruned (for [{sidecar :path :as state} states]
+                   (reduce (fn [s kind]
+                             (update s kind (fn [rs]
+                                              (vec (remove #(forgotten (assoc % :path sidecar)) rs)))))
+                           state kinds))
+          tally (fn [entries]
+                  (merge (zipmap kinds (repeat 0)) (frequencies (map :kind entries))))
+          forgot (tally (remove :kept? missing))
+          kept (tally (filter :kept? missing))
+          none? #(every? zero? (vals %))
+          both #(str (pluralize (:regions %) "review record") ", "
+                     (pluralize (:tickets %) "ticket reference"))
+          under (when prefix (str " under " prefix))]
+      (doseq [[state after] (map vector states pruned)
+              :when (not= state after)]
+        (save-state! after))
+      (emit opts {:forgot forgot :kept kept :path prefix}
+            (fn [_]
+              (println (if (empty? missing)
+                         (str "nothing missing" under)
+                         (str "forgot " (if (none? forgot) "nothing" (both forgot)) under
+                              (when-not (none? kept)
+                                (str "; kept " (both kept) " of unreadable files"))))))))))
+
+(defn cmd-forget [{:keys [opts]}]
+  (cond
+    (:missing opts) (forget-missing! opts)
+    :else
+    (let [target (parse-target (:target opts))
+          path (rel-path (:path target))
+          {:keys [start end]} target
+          region {:path path :start start :end end}
+          ;; the file may be long gone: match where a record sits now, or where
+          ;; it was recorded
+          stored-match? (fn [sidecar r]
+                          (and (= sidecar path)
+                               (or (nil? start)
+                                   (and (= start (:start r)) (= end (:end r))))))
+          dropped (atom 0)]
+      (assert-readable! path)
+      (parse-store!)
+      (when start
+        (let [rs (vec (concat (records) (ticket-records)))]
+          (prefetch! rs)))
+      (doseq [sidecar (stored-paths)
+              :let [state (read-state sidecar)]
+              :when state
+              :let [keep? (fn [r]
+                            (if (or (stored-match? sidecar r)
+                                    (and start (same-region? region (assoc r :path sidecar))))
+                              (do (swap! dropped inc) false)
+                              true))
+                    pruned (-> state
+                               (update :regions #(vec (filter keep? %)))
+                               (update :tickets #(vec (filter keep? %))))]
+              :when (not= state pruned)]
+        (save-state! (assoc pruned :path sidecar)))
+      ;; Forget acts on whole records (ADR-0018): a range inside one matches
+      ;; nothing, and saying so with exit 0 was a silent no-op in every caller.
+      (when (zero? @dropped)
+        (refuse-empty-forget! path start end))
+      (emit opts {:forgot @dropped :path path :start start :end end}
+            (fn [_] (println (str "forgot " (pluralize @dropped "record") " at " path
+                                  (when start (str ":" start "-" end)))))))))
 
 (defn cmd-regions [{:keys [opts]}]
   (let [path (rel-path (:path opts))
@@ -2141,7 +2226,7 @@ directory's root stay in full, which is what you want for `signers`.
                      (some #(= path %) (stored-paths)))]
       (when-not known? (die (str "no such file: " path)))
       (let [ignored (ignored-files)
-            [eligible exclusion] (path-eligibility path ignored)
+            [eligible exclusion] (path-eligibility path (:kind cur) ignored)
             condition (name (:kind cur))
             total (case (:kind cur)
                     :text (max 1 (:line-count cur))
@@ -2234,23 +2319,41 @@ directory's root stay in full, which is what you want for `signers`.
                                  (empty? (:reviewed-ranges f)) (paint :dim "none")
                                  :else (fmt-ranges (:reviewed-ranges f)))))))))
 
-(defn render-tickets [tickets]
-  (when (seq tickets)
+(defn- render-block
+  "A block after the files: `title` and how many `items`, then a row per item,
+   its path and region padded to one width, followed by what `cells` gives."
+  [title items cells]
+  (when (seq items)
     (println)
-    (println (str (paint :bold "TICKETS") "  " (paint :dim (str (count tickets)))))
-    (let [longest (apply max 0 (map #(count (str (:path %) (fmt-region %))) tickets))
+    (println (str (paint :bold title) "  " (paint :dim (str (count items)))))
+    (let [longest (apply max 0 (map #(count (str (:path %) (fmt-region %))) items))
           width (min 60 (max 20 longest))]
-      (doseq [t tickets]
+      (doseq [item items]
         (println (str "  " (format (str "%-" width "s")
-                                   (shorten-path (str (:path t) (fmt-region t)) width))
-                      "  " (:ticket t)
-                      "  " (paint (case (:state t) :stale :yellow :reviewed :green :dim)
-                                  (name (:state t)))))))))
+                                   (shorten-path (str (:path item) (fmt-region item)) width))
+                      (cells item)))))))
+
+(defn render-tickets [tickets]
+  (render-block "TICKETS" tickets
+                (fn [t]
+                  (str "  " (:ticket t)
+                       "  " (paint (case (:state t) :stale :yellow :reviewed :green :dim)
+                                   (name (:state t)))))))
+
+(defn render-missing [missing]
+  (let [reason-width (apply max 0 (map #(count (:reason %)) missing))]
+    (render-block "MISSING" missing
+                  (fn [{:keys [reason original]}]
+                    (str "  " (format (str "%-" reason-width "s") reason)
+                         (paint :dim (str "  reviewed " (or (:timestamp original) "?")
+                                          " by " (or (:reviewer original) "?"))))))))
 
 (defn cmd-status [{:keys [opts]}]
   (let [prefix (some-> (:path opts) (str/replace #"/$" "") rel-path)
         scope (when (and prefix (not= prefix ".")) prefix)
-        by-path (resolved-by-path)
+        stored (records)
+        resolutions (vec (resolve-regions stored))
+        by-path (resolved-by-path resolutions)
         all-files (->> (eligible-files)
                        (filter #(under? (:path %) prefix))
                        (map #(file-coverage by-path %))
@@ -2267,20 +2370,34 @@ directory's root stay in full, which is what you want for `signers`.
                        (map (fn [t res] (assoc res :ticket (:ticket t))) ts (resolve-regions ts)))
                      (filter #(under? (:path %) prefix))
                      (sort-by (juxt :path #(or (:start %) 0))))
+        ;; a missing record has no current location, so it is reported at
+        ;; the path and bounds it was made with (ADR-0020)
+        missing (->> (map vector stored resolutions)
+                     (filter (fn [[record res]]
+                               (and (= :missing (:state res))
+                                    (under? (:path record) prefix))))
+                     (map (fn [[record res]]
+                            {:path (:path record) :start (:start record)
+                             :end (:end record) :reason (:reason res)
+                             :original (original-provenance record)}))
+                     (sort-by (juxt :path #(or (:start %) 0)
+                                    #(get-in % [:original :timestamp]))))
         data {:coverage coverage
               :files (mapv #(-> (dissoc % :reviewed-ranges :fully-reviewed)
                                 (assoc :ranges (fmt-ranges (:reviewed-ranges %))))
                            files)
               :tickets (mapv #(-> (select-keys % [:path :start :end :ticket])
                                   (assoc :state (name (:state %))))
-                             tickets)}]
+                             tickets)
+              :missing (vec missing)}]
     (emit opts data
           (fn [_]
             (if (empty? all-files)
               (println (str "no eligible files" (when scope (str " under " scope))))
               (do (render-coverage coverage scope)
                   (render-files files hidden)))
-            (render-tickets tickets)))))
+            (render-tickets tickets)
+            (render-missing missing)))))
 
 (defn- stale-and-reviewed
   "The stale fragments of every record, and the reviewed ranges of each path, in
@@ -2299,7 +2416,8 @@ directory's root stay in full, which is what you want for `signers`.
                     acc
                     (fragments-or-whole res)))
           {:stale [] :reviewed {}}
-          resolutions))
+          ;; status reports the missing records (ADR-0020)
+          (remove #(= :missing (:state %)) resolutions)))
 
 (defn cmd-stale [{:keys [opts]}]
   (let [{:keys [stale reviewed]} (stale-and-reviewed (resolve-regions (records)))
@@ -2494,13 +2612,16 @@ directory's root stay in full, which is what you want for `signers`.
    ;; An enum, not a set: it keeps the order it is written in, so help and the
    ;; error name dir first, as the default and as the order a reader meets.
    :order {:enum ["dir" "cochange"] :desc "`next` order (default: dir)"}
-   :gaps {:coerce :boolean :desc "hide fully reviewed files from `status`"}})
+   :gaps {:coerce :boolean :desc "hide fully reviewed files from `status`"}
+   :missing {:coerce :boolean
+             :desc "drop the missing records stored under <target>, a file or directory, or anywhere without one"}})
 
 (def commands
   "One entry per command. :doc is both its line in `legu --help` and the
    description in its own help; :arguments names the arguments it takes, in
-   order, :optional the ones it can run without, and :options the keys of
-   command-options it reads. An entry without :run is a group: it runs
+   order, :optional the ones it can run without, :optional-with the ones it
+   can run without when given the option each names, and :options the keys
+   of command-options it reads. An entry without :run is a group: it runs
    nothing itself, and the entries whose :cmds extend its own are its
    subcommands."
   [{:cmds ["mark"] :run cmd-mark :arguments [:target] :options [:reviewer]
@@ -2508,7 +2629,8 @@ directory's root stay in full, which is what you want for `signers`.
    {:cmds ["ticket"] :run cmd-ticket :arguments [:target :id]
     :doc "anchor a ticket reference"}
    {:cmds ["forget"] :run cmd-forget :arguments [:target]
-    :doc "drop the records anchored at a region; fails when there are none"}
+    :optional-with {:target :missing} :options [:missing]
+    :doc "drop the records at a region, or with --missing the missing ones"}
    {:cmds ["status"] :run cmd-status :arguments [:path] :optional #{:path}
     :options [:gaps]
     :doc "per-file review state"}
@@ -2561,8 +2683,9 @@ directory's root stay in full, which is what you want for `signers`.
    is not content to run without, and did not get. Naming the first rather than
    any of them is what makes a bare `legu ticket` ask for <target>, the one the
    reader has to supply before <id> means anything."
-  [{:keys [arguments optional]} opts]
-  (when-let [argument (first (remove #(or (contains? optional %) (contains? opts %))
+  [{:keys [arguments optional optional-with]} opts]
+  (when-let [argument (first (remove #(or (contains? optional %) (contains? opts %)
+                                          (get opts (get optional-with %)))
                                      arguments))]
     (str "required argument: " (argument-ref argument optional))))
 
