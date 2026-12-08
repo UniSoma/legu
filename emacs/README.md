@@ -47,8 +47,15 @@ Two keystrokes per chunk after the first. When a region you read goes stale:
 ```
 C-c r ]          jump to it
 C-c r s          the diff since the commit you read it at, in a side window
-r                re-mark it and put the windows back
+r                re-mark the hunk at point; the next one takes its place
+R                or re-mark every hunk at once
 ```
+
+The diff shows only the hunks with stale lines in them, and `r` marks just
+those lines: a hunk's context lines and the changes beside it that nobody had
+read are left as they are. Once the last hunk is re-marked the diff closes and
+the windows go back. A region with no stale line, one only reviewed or not
+yet verified, has no hunk to take: there `r` re-marks the whole region.
 
 When a file you reviewed is gone, its review records are missing. The queue
 lists them under a MISSING heading below STALE, at the region each was made
@@ -263,9 +270,10 @@ read-only buffer frees up:
 | `?` `g?` | `legu-dispatch` | |
 | `q` | quit | |
 
-And in the diff buffer: `r` re-marks, `=` runs ediff, `q` quits and puts the
-windows back. In `*legu-failures*`: `RET` visits, `r` retries, `x` discards
-one and `X` all of them, `gr` refreshes and `q` quits.
+And in the diff buffer: `r` re-marks the hunk at point, `R` every hunk, `=`
+runs ediff, `q` quits and puts the windows back. In `*legu-failures*`: `RET`
+visits, `r` retries, `x` discards one and `X` all of them, `gr` refreshes and
+`q` quits.
 
 The key hints drawn in these buffers, the queue's footer, the diff's header
 line and each failure's line, are looked up in the buffer's own keymaps.
@@ -316,7 +324,7 @@ the mark it produced.
 emacs -Q --batch -L . -l legu-tests.el -f ert-run-tests-batch-and-exit
 ```
 
-179 tests. The pure half covers range arithmetic, the sidecar reader, the
+183 tests. The pure half covers range arithmetic, the sidecar reader, the
 derived coverage numbers, the dired column's sums and formatting, painting
 precedence, the queue's redraw after a mark and the overlay lifecycle. The other
 half drives the real `legu` binary against real scratch git repositories —

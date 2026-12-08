@@ -89,6 +89,7 @@ is nil.  Also suitable for `evil-collection-setup-hook'."
     "r" #'legu-list-mark)
   (evil-define-key* 'normal legu-diff-mode-map
     "r" #'legu-diff-remark
+    "R" #'legu-diff-remark-all
     ;; Not `e' or `ge': both are taken by evil-collection's diff-mode minor
     ;; mode map, which no major mode keymap outranks.  `=' is free in a
     ;; read-only buffer and reads as "compare".

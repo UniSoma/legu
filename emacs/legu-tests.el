@@ -2788,6 +2788,87 @@ is visible, not so it is wanted."
                                          (legu-region-record-at root "a.txt" 20)))))))
         (kill-buffer buffer)))))
 
+(defmacro legu-test--with-hunked-diff (&rest body)
+  "Open the diff of a read region two edits made stale, then run BODY in it.
+Lines 1-40 of a.txt are read; lines 5 and 30 change inside the region and
+line 55 outside it.  `marked' collects each range `legu-mark' is given,
+in order, without running the CLI."
+  (declare (indent 0))
+  `(legu-test--with-repo (list (cons "a.txt" (concat (legu-test--lines 60) "\n")))
+     (legu-test--legu "mark" "a.txt:1-40")
+     (with-temp-file (expand-file-name "a.txt" root)
+       (insert (replace-regexp-in-string
+                "^line \\(5\\|30\\|55\\)$" "edited \\1"
+                (concat (legu-test--lines 60) "\n"))))
+     (let ((buffer (find-file-noselect (expand-file-name "a.txt" root)))
+           (marked nil))
+       (unwind-protect
+           (with-current-buffer buffer
+             (legu-mode 1)
+             (legu-refresh-snapshot root)
+             (should (legu-test--wait
+                      (lambda () (plist-get (legu-snapshot root) :coverage))))
+             (legu--repaint)
+             (should (equal '((5 . 5) (30 . 30)) (plist-get legu--painted :stale)))
+             (goto-char (legu--line-position 5))
+             (legu-diff-stale)
+             (cl-letf (((symbol-function 'legu-mark)
+                        (lambda (region) (setq marked (append marked (list region))))))
+               (with-current-buffer (get-buffer "*legu-diff: a.txt*")
+                 ,@body)))
+         (kill-buffer buffer)))))
+
+(ert-deftest legu-test-diff-shows-only-the-hunks-with-stale-lines ()
+  ;; Line 55 changed too, but nobody had read it: nothing there to re-mark.
+  (legu-test--with-hunked-diff
+    (should (equal '(((5 . 5)) ((30 . 30)))
+                   (mapcar #'legu-diff--targets (legu-diff--hunks))))
+    (should-not (string-match-p "edited 55" (buffer-string)))
+    (should (string-match-p "2 stale hunks" (format "%s" header-line-format)))))
+
+(ert-deftest legu-test-diff-remarks-one-hunk-and-keeps-the-rest ()
+  (legu-test--with-hunked-diff
+    (goto-char (nth 0 (cadr (legu-diff--hunks))))
+    (forward-line 2)
+    (legu-diff-remark)
+    (should (equal '((30 . 30)) marked))
+    (should (buffer-live-p (current-buffer)))
+    (should (= 1 (length (legu-diff--hunks))))
+    (should-not (string-match-p "edited 30" (buffer-string)))
+    (should (string-match-p "1 stale hunk" (format "%s" header-line-format)))
+    ;; the last hunk re-marked closes the diff
+    (let ((diff (current-buffer)))
+      (legu-diff-remark)
+      (should (equal '((30 . 30) (5 . 5)) marked))
+      (should-not (buffer-live-p diff)))))
+
+(ert-deftest legu-test-diff-remark-all-marks-every-hunk-and-closes ()
+  (legu-test--with-hunked-diff
+    (let ((diff (current-buffer)))
+      (legu-diff-remark-all)
+      (should (equal '((5 . 5) (30 . 30)) marked))
+      (should-not (buffer-live-p diff)))))
+
+(ert-deftest legu-test-diff-without-stale-lines-remarks-the-region ()
+  ;; A reviewed or unverified region has no stale hunk to take one at a
+  ;; time, so `r' keeps re-marking the region the diff was opened on.
+  (let ((source (generate-new-buffer " *legu-source*"))
+        (marked nil))
+    (unwind-protect
+        (progn
+          (with-current-buffer source (insert (legu-test--lines 20) "\n"))
+          (with-temp-buffer
+            (insert "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n"
+                    "@@ -1,2 +1,2 @@\n-line 1\n+edited 1\n line 2\n")
+            (legu-diff-mode)
+            (setq legu-diff--source (list :buffer source :start 3 :end 9 :stale nil))
+            (cl-letf (((symbol-function 'legu-mark)
+                       (lambda (region) (push region marked)))
+                      ((symbol-function 'legu-diff-quit) #'ignore))
+              (legu-diff-remark)
+              (should (equal '((3 . 9)) marked)))))
+      (kill-buffer source))))
+
 ;;;; Evil
 
 ;; What evil highlights is not what `region-beginning' and `region-end'
@@ -2915,6 +2996,7 @@ is visible, not so it is wanted."
     (evil-normalize-keymaps)
     (should (eq #'legu-diff-quit (key-binding (kbd "q"))))
     (should (eq #'legu-diff-remark (key-binding (kbd "r"))))
+    (should (eq #'legu-diff-remark-all (key-binding (kbd "R"))))
     (should (eq #'legu-diff-ediff (key-binding (kbd "="))))))
 
 (ert-deftest legu-test-evil-on-screen-keys-are-evils ()
