@@ -1790,6 +1790,48 @@ With a prefix argument REFRESH, refresh the snapshot first."
       (legu-visit-sidecar (expand-file-name file root)))))
 
 
+;;;; Keys named on screen
+
+(defun legu--key-label (command)
+  "The key that runs COMMAND in the current buffer, as a label, or nil.
+Read from the active keymaps, never written out: under evil the queue's
+keys are not the Emacs keymap's, and a footer that said `s diff' sent
+users to `ignore'.  A run of printing characters reads as one key, `gr'
+rather than the `g r' of `key-description'.
+
+`where-is-internal' walks evil's per-state maps whether or not evil is on
+here, as `<normal-state> d', and the menu bar, so only a key that runs
+COMMAND when pressed in this buffer counts.  The shortest wins, a printing key on a tie: `RET'
+over `gd', `o' over `S-<return>'."
+  (let* ((printing (lambda (key)
+                     (seq-every-p (lambda (e) (and (characterp e) (< 32 e 127))) key)))
+         (live (seq-filter (lambda (key)
+                             (and (not (memq (aref key 0)
+                                             '(menu-bar tool-bar tab-bar
+                                               mode-line header-line)))
+                                  (not (seq-some (lambda (e)
+                                                   (and (symbolp e)
+                                                        (string-suffix-p "-state"
+                                                                         (symbol-name e))))
+                                                 key))
+                                  (eq command (key-binding key))))
+                           (where-is-internal command)))
+         (best (car (seq-sort-by (lambda (key)
+                                   (+ (length key) (if (funcall printing key) 0 0.5)))
+                                 #'< live))))
+    (when best
+      (if (funcall printing best) (concat best) (key-description best)))))
+
+(defun legu--key-hints (&rest pairs)
+  "`[KEY] LABEL' for each (COMMAND LABEL) in PAIRS that has a key here."
+  (mapconcat #'identity
+             (delq nil (mapcar (lambda (p)
+                                 (when-let* ((key (legu--key-label (car p))))
+                                   (format "[%s] %s" key (cadr p))))
+                               pairs))
+             "   "))
+
+
 ;;;; The failures buffer
 
 (defvar-keymap legu-failures-mode-map
@@ -1823,7 +1865,11 @@ With a prefix argument REFRESH, refresh the snapshot first."
                               (plist-get f :time) (plist-get f :verb)
                               (plist-get f :args)
                               (propertize (plist-get f :message) 'face 'legu-error)))
-              (insert "            [r] retry   [RET] visit   [k] discard\n\n")
+              (insert "            "
+                      (legu--key-hints '(legu-failures-retry "retry")
+                                       '(legu-failures-visit "visit")
+                                       '(legu-failures-discard "discard"))
+                      "\n\n")
               (put-text-property start (point) 'legu-failure f))))
         (goto-char (point-min))))
     (pop-to-buffer buffer)))

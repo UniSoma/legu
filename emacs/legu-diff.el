@@ -107,7 +107,10 @@ With a prefix argument EDIFF, run `ediff' against that commit instead."
                                          (min 10 (length (or (alist-get 'timestamp record) "?"))))
                               (or (alist-get 'reviewer record) "?")
                               (substring commit 0 (min 8 (length commit))))
-                      (propertize "   [r] re-mark   [e] ediff   [q] quit"
+                      (propertize (concat "   "
+                                          (legu--key-hints '(legu-diff-remark "re-mark")
+                                                           '(legu-diff-ediff "ediff")
+                                                           '(legu-diff-quit "quit")))
                                   'face 'legu-list-count)))
           (goto-char (point-min))
           (legu-diff--goto-region start end))

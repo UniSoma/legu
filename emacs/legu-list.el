@@ -232,9 +232,11 @@ with a few lines read does not look like one with none."
           (next (legu-list--insert-next snapshot)))
       (legu-list--insert-empty cov stale next))
     (insert "\n" (legu-list--face
-                  (legu-list--keys '("RET" "visit") '("r" "mark") '("s" "diff")
-                                   '("t" "ticket") '("k" "forget") '("f" "filter")
-                                   '("g" "refresh") '("c" "coverage"))
+                  (legu-list--keys '(legu-list-visit "visit") '(legu-list-mark "mark")
+                                   '(legu-list-diff "diff") '(legu-list-ticket "ticket")
+                                   '(legu-list-forget "forget")
+                                   '(legu-list-toggle-filter "filter")
+                                   '(revert-buffer "refresh") '(legu-coverage "coverage"))
                   'legu-list-count)
             "\n")
     (pcase-dolist (`(,window . ,a) windows)
@@ -243,10 +245,13 @@ with a few lines read does not look like one with none."
     (legu-list--goto-anchor anchor)))
 
 (defun legu-list--keys (&rest pairs)
-  "The footer: every (KEY LABEL) in PAIRS, keys picked out."
+  "The footer: every (COMMAND LABEL) in PAIRS that has a key here.
+Each key is looked up in this buffer, so evil users see evil's keys."
   (mapconcat (lambda (p)
-               (concat (legu-list--face (car p) 'legu-list-key) " " (cadr p)))
-             pairs "   "))
+               (concat (legu-list--face (legu--key-label (car p)) 'legu-list-key)
+                       " " (cadr p)))
+             (seq-filter (lambda (p) (legu--key-label (car p))) pairs)
+             "   "))
 
 (defun legu-list--insert-empty (cov stale next)
   "Say what an empty queue means, given the section counts STALE and NEXT.
@@ -314,7 +319,9 @@ The bars share one scale, so the three rows read as one stacked bar."
                      (plist-get cov :files) (plist-get cov :lines))
              'legu-list-count)
             (legu-list--right
-             (concat (legu-list--face "f" 'legu-list-key) " "
+             (concat (legu-list--face (or (legu--key-label 'legu-list-toggle-filter) "")
+                                     'legu-list-key)
+                     " "
                      (legu-list--face
                       (pcase legu-list--filter
                         ('stale "stale only") ('unreviewed "unreviewed only") (_ "all"))

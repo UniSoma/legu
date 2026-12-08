@@ -386,6 +386,44 @@ parse is not skipped, since the lines a merge conflict wraps are records."
       (puthash "/tmp/x/" (list :state 'error) legu--snapshots)
       (should (equal (substring-no-properties (legu--lighter)) " legu!")))))
 
+(defun legu-test--evil-off ()
+  "Turn evil off in this buffer, if a run with evil loaded turned it on."
+  (when (bound-and-true-p evil-local-mode)
+    (evil-local-mode -1)))
+
+(ert-deftest legu-test-on-screen-keys-are-the-emacs-keymaps-without-evil ()
+  ;; The footer and the hints name what the keymaps bind, so without evil
+  ;; they are the Emacs keys.  The evil group below pins the other half.
+  ;; A run with evil loaded turns it on everywhere, so turn it off here.
+  (let ((legu--snapshots (make-hash-table :test #'equal)))
+    (puthash "/tmp/x/"
+             (list :state 'fresh :started (current-time)
+                   :coverage (list :lines 10 :reviewed 5 :stale 0 :never 5 :files 1))
+             legu--snapshots)
+    (with-temp-buffer
+      (legu-list-mode)
+      (legu-test--evil-off)
+      (setq legu-list--root "/tmp/x/")
+      (legu-list--render)
+      (let ((text (substring-no-properties (buffer-string))))
+        (should (string-match-p "RET visit   r mark   s diff   t ticket   k forget   \
+f filter   g refresh   c coverage" text))
+        (should (string-match-p "f all$" text)))))
+  (with-temp-buffer
+    (legu-failures-mode)
+    (legu-test--evil-off)
+    (should (equal "[r] retry   [RET] visit   [k] discard"
+                   (legu--key-hints '(legu-failures-retry "retry")
+                                    '(legu-failures-visit "visit")
+                                    '(legu-failures-discard "discard")))))
+  (with-temp-buffer
+    (legu-diff-mode)
+    (legu-test--evil-off)
+    (should (equal "[r] re-mark   [e] ediff   [q] quit"
+                   (legu--key-hints '(legu-diff-remark "re-mark")
+                                    '(legu-diff-ediff "ediff")
+                                    '(legu-diff-quit "quit"))))))
+
 (ert-deftest legu-test-list-banner-is-driven-by-errors ()
   (let ((legu--snapshots (make-hash-table :test #'equal)))
     (puthash "/tmp/x/"
@@ -2878,6 +2916,63 @@ is visible, not so it is wanted."
     (should (eq #'legu-diff-quit (key-binding (kbd "q"))))
     (should (eq #'legu-diff-remark (key-binding (kbd "r"))))
     (should (eq #'legu-diff-ediff (key-binding (kbd "="))))))
+
+(ert-deftest legu-test-evil-on-screen-keys-are-evils ()
+  (skip-unless (legu-test--evil-p))
+  (require 'legu-evil)
+  ;; The footer used to say `s diff', `t ticket', `k forget' and `f
+  ;; filter' under evil, where those keys are `ignore' and three motions.
+  (let ((legu--snapshots (make-hash-table :test #'equal)))
+    (puthash "/tmp/x/"
+             (list :state 'fresh :started (current-time)
+                   :coverage (list :lines 10 :reviewed 5 :stale 0 :never 5 :files 1))
+             legu--snapshots)
+    (legu-test--with-evil-buffer ""
+      (legu-list-mode)
+      (evil-local-mode 1)
+      (evil-normal-state)
+      (evil-normalize-keymaps)
+      (setq legu-list--root "/tmp/x/")
+      (legu-list--render)
+      (let ((text (substring-no-properties (buffer-string))))
+        (dolist (hint '("d diff" "a ticket" "x forget" "gf filter" "gr refresh"))
+          (should (string-match-p (regexp-quote hint) text)))
+        (should-not (string-match-p "s diff\\|k forget" text))
+        (should (string-match-p "gf all$" text)))))
+  (legu-test--with-evil-buffer ""
+    (legu-diff-mode)
+    (evil-local-mode 1)
+    (evil-normal-state)
+    (evil-normalize-keymaps)
+    (should (string-match-p (regexp-quote "[=] ediff")
+                            (legu--key-hints '(legu-diff-ediff "ediff"))))))
+
+(ert-deftest legu-test-evil-legu-buffers-start-in-normal-state ()
+  (skip-unless (legu-test--evil-p))
+  (require 'legu-evil)
+  ;; Plain evil starts `compilation-mode' children in motion state, where
+  ;; the queue's normal state keys do not apply: `RET' was `evil-ret'.
+  (dolist (mode '(legu-list-mode legu-diff-mode legu-failures-mode))
+    (should (eq 'normal (evil-initial-state mode)))))
+
+(ert-deftest legu-test-evil-failures-buffer-keys-are-legus ()
+  (skip-unless (legu-test--evil-p))
+  (require 'legu-evil)
+  (legu-test--with-evil-buffer ""
+    (legu-failures-mode)
+    (evil-local-mode 1)
+    (evil-normal-state)
+    (evil-normalize-keymaps)
+    (should (eq #'legu-failures-visit (key-binding (kbd "RET"))))
+    (should (eq #'legu-failures-retry (key-binding (kbd "r"))))
+    (should (eq #'legu-failures-discard (key-binding (kbd "x"))))
+    (should (eq #'legu-failures-discard-all (key-binding (kbd "X"))))
+    (should (eq #'revert-buffer (key-binding (kbd "gr"))))
+    (should (eq #'evil-previous-line (key-binding (kbd "k"))))
+    (should (equal "[r] retry   [RET] visit   [x] discard"
+                   (legu--key-hints '(legu-failures-retry "retry")
+                                    '(legu-failures-visit "visit")
+                                    '(legu-failures-discard "discard"))))))
 
 (ert-deftest legu-test-evil-marking-ends-the-selection ()
   (skip-unless (legu-test--evil-p))

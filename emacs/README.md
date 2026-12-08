@@ -264,13 +264,25 @@ read-only buffer frees up:
 | `q` | quit | |
 
 And in the diff buffer: `r` re-marks, `=` runs ediff, `q` quits and puts the
-windows back.
+windows back. In `*legu-failures*`: `RET` visits, `r` retries, `x` discards
+one and `X` all of them, `gr` refreshes and `q` quits.
+
+The key hints drawn in these buffers, the queue's footer, the diff's header
+line and each failure's line, are looked up in the buffer's own keymaps.
+Under evil they name the keys above, not the Emacs ones.
+
+All three buffers start in normal state. Plain evil would start the queue in
+motion state, as it does every `compilation-mode` buffer, and none of the
+keys above would apply there. evil-collection already changes that for
+`compilation-mode`; legu sets it for its own modes, so they work with or
+without evil-collection.
 
 Three of those choices are forced, and worth knowing about:
 
-- **Diff is `d`, not the `s` the Emacs keymap uses.** Doom enables
-  evil-snipe, whose minor mode map outranks every major mode's, so `s`, `S`,
-  `f` and `t` in any buffer are snipes and no keymap can take them back.
+- **Diff is `d`, not the `s` the Emacs keymap uses.** `f` and `t` are
+  motions, and `s` is `ignore` under evil-collection's compile bindings, or
+  a snipe when evil-snipe is on. evil-snipe's minor mode map outranks every
+  major mode's, so no keymap can take those keys back.
 - **`?` opens the transient** instead of searching backwards, which is the
   bargain evil-collection already strikes in magit.
 - **`q` in the diff buffer is caught by a command remap.** evil-collection
@@ -304,7 +316,7 @@ the mark it produced.
 emacs -Q --batch -L . -l legu-tests.el -f ert-run-tests-batch-and-exit
 ```
 
-175 tests. The pure half covers range arithmetic, the sidecar reader, the
+179 tests. The pure half covers range arithmetic, the sidecar reader, the
 derived coverage numbers, the dired column's sums and formatting, painting
 precedence, the queue's redraw after a mark and the overlay lifecycle. The other
 half drives the real `legu` binary against real scratch git repositories —

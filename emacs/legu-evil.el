@@ -34,6 +34,7 @@
 (require 'legu-diff)
 
 (declare-function evil-define-key* "evil-core")
+(declare-function evil-set-initial-state "evil-core")
 (declare-function evil-visual-state-p "evil-states")
 (declare-function evil-exit-visual-state "evil-states")
 
@@ -54,6 +55,12 @@ key acts on a range the user believes is spent."
   "Bind legu's queue and diff buffers the way evil users expect.
 Called automatically when evil is present, unless `legu-evil-integration'
 is nil.  Also suitable for `evil-collection-setup-hook'."
+  ;; Every binding below is a normal state one, but evil starts
+  ;; `compilation-mode' and its children in motion state, where none of
+  ;; them apply.  evil-collection moves `compilation-mode' to normal, which
+  ;; is why Doom never showed it; plain evil does not.
+  (dolist (mode '(legu-list-mode legu-diff-mode legu-failures-mode))
+    (evil-set-initial-state mode 'normal))
   (evil-define-key* 'normal legu-list-mode-map
     (kbd "RET") #'legu-list-visit
     (kbd "S-<return>") #'legu-list-visit-other-window
@@ -92,6 +99,15 @@ is nil.  Also suitable for `evil-collection-setup-hook'."
     "q" #'legu-diff-quit
     "ZQ" #'legu-diff-quit
     "ZZ" #'legu-diff-quit)
+  ;; Under evil the Emacs keys here are motions or `ignore': `k' moves up
+  ;; and `r' does nothing.  `x' discards, as it forgets in the queue.
+  (evil-define-key* 'normal legu-failures-mode-map
+    (kbd "RET") #'legu-failures-visit
+    "r" #'legu-failures-retry
+    "x" #'legu-failures-discard
+    "X" #'legu-failures-discard-all
+    "gr" #'revert-buffer
+    "q" #'quit-window)
   ;; `legu-mode-map' is a minor mode map, so these outrank a major mode's
   ;; own bindings in every source buffer -- which is why they are confined
   ;; to two pairs of unbound bracket motions, and why they are optional.
